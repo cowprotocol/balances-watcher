@@ -385,33 +385,43 @@ etc.) over one shared `flux-apps/balances-watcher/` template.
 
 ### Release flow
 
-Versioning is semantic and label-driven. Everything lives in a single
-workflow — **`.github/workflows/build-and-release.yml`** — with two jobs:
+Merging never releases anything. A release is started by hand and gets a
+semantic version. Two workflows:
 
-- **`build`** — Dockerfile build.
+- **`.github/workflows/build.yml`** — Dockerfile build.
   - On PR: build only, no push (smoke check).
   - On merge (`pull_request_target: closed` + `merged=true`): build and
-    push `:sha-<7>`.
-- **`release`** (`needs: build`) — runs only on merge.
-  1. Reads the merged PR's labels and picks the bump:
+    push `:sha-<7>`. Neither staging nor prod picks this tag up.
+- **`.github/workflows/release.yml`** — runs only when someone starts it, and
+  only from `main`:
+  1. Picks the version from the chosen bump:
 
-     | PR label | Bump | Example |
-     |---|---|---|
-     | `breaking` | MAJOR + 1 | `v1.4.7 → v2.0.0` |
-     | `hotfix` | PATCH + 1 | `v1.4.7 → v1.4.8` |
-     | (none) | MINOR + 1 (default) | `v1.4.7 → v1.5.0` |
+     | Bump | Example |
+     |---|---|
+     | `patch` | `v1.4.7 → v1.4.8` |
+     | `minor` (default) | `v1.4.7 → v1.5.0` |
+     | `major` | `v1.4.7 → v2.0.0` |
 
-  2. Retags the `:sha-<7>` image from step 1 with `:vX.Y.Z`, `:vX.Y`,
-     and `:latest` via `docker buildx imagetools create` — a manifest-level
+  2. Retags the existing `:sha-<7>` image with `:vX.Y.Z`, `:vX.Y`, and
+     `:latest` via `docker buildx imagetools create` — a manifest-level
      alias, no rebuild.
   3. Pushes the git tag.
   4. Creates a GitHub Release with auto-generated notes (PR titles + authors
      between the previous Release and the new one).
 
-`release` starts only after `build` succeeds — `needs: build` gates it.
+To release, wait until the **Build** run of the last merge is green, then
+use Actions → **Release** → *Run workflow* (branch `main`), or:
+
+```bash
+gh workflow run release.yml --ref main -f bump=minor
+```
+
+It releases the commit `main` points to when the run is started, with
+everything merged since the previous release. Commits merged later wait for
+the next one.
+
 Language-side checks (clippy, fmt, tests, integration, audit) live in
-`code-checks.yml` and gate the merge itself via branch protection, so
-by the time `release` runs everything was green on the PR.
+`code-checks.yml` and gate the merge itself via branch protection.
 
 #### Ordering inside `release`
 
@@ -429,24 +439,23 @@ the git-tag convention (`v1.6.1`) and the pre-consolidation GHCR history
 the `v` — we bypass that by using `docker buildx imagetools create --tag`
 directly with the raw string.
 
-#### Skip-empty guard
+#### When a release refuses to start
 
-`release` short-circuits if `HEAD` already sits on the latest tag (`git diff
---quiet $LATEST..HEAD`). This handles two cases: re-runs after a transient
-failure, and no-op merges (revert-then-reapply). Without it we'd tag the
-same commit under two versions.
+The run fails with an error, before any tag is created, if:
 
-#### Why one workflow, not a chain
+- it was started from a branch other than `main`;
+- the commit already has a version tag;
+- the commit does not contain the latest release (a re-run of an old run);
+- the `:sha-<7>` image is missing, because its build is still running or has
+  failed. Wait for the **Build** run or re-run it, then start the release again.
 
-Earlier iterations split tagging and image build into two separate workflow
-files, wired together by the tag push. GitHub silently exempts pushes made
-with `GITHUB_TOKEN` from triggering downstream workflows (loop-protection
-rule), so that chain required a PAT on the tag push. Later attempts kept
-two workflows but had them run in parallel — they raced on the shared
-buildx GHA cache with `failed to reserve cache`. Consolidating into one
-workflow with `needs: build` removes both problems: plain `GITHUB_TOKEN`
-with `contents:write` + `packages:write` is enough, and there's no
-parallel writer competing for the cache.
+#### Why two workflows
+
+`release.yml` reuses the image that the merge has already built, so the two
+never build in parallel or compete for the cache. It is started by a person,
+not by a tag push, so it needs no PAT: GitHub ignores pushes made with
+`GITHUB_TOKEN` when it triggers workflows. Separate files also keep separate
+concurrency groups, so a merge build cannot evict a pending release.
 
 #### Promoting staging → prod
 

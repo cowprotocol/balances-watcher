@@ -1,0 +1,129 @@
+name: Release
+
+# Started by hand: Actions → Release → Run workflow. Releases the commit that
+# main pointed to at that moment, by retagging the image `build.yml` pushed
+# for it. No rebuild.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        options: [patch, minor, major]
+        default: minor
+        required: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+# Serialize releases: two at once would compute the same next version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Tag & Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # git tag push + createRelease
+      packages: write   # `docker buildx imagetools create` on GHCR
+
+    steps:
+      - name: Check the branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases run only from main, not from $GITHUB_REF_NAME."
+          exit 1
+
+      # Pinned to the commit the run started on, so the image and the git tag
+      # match even if main moves meanwhile.
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          # Keep credentials here — we need them for `git push origin <tag>`
+          # in the "Create and push tag" step below.
+
+      # The ancestor check stops a re-run of an old run from moving :latest
+      # back to an older commit.
+      - name: Compute next version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          EXISTING=$(git tag --points-at HEAD --list 'v*' | head -1)
+          if [ -n "$EXISTING" ]; then
+            echo "::error::Commit ${GITHUB_SHA::7} is already released as $EXISTING. If its GitHub Release is missing, create it from that tag."
+            exit 1
+          fi
+
+          LATEST=$(git tag --list 'v*' --sort=-v:refname | head -1)
+          if [ -n "$LATEST" ] && ! git merge-base --is-ancestor "$LATEST" HEAD; then
+            echo "::error::Commit ${GITHUB_SHA::7} does not contain the latest release $LATEST. Start a new run from main."
+            exit 1
+          fi
+
+          LATEST=${LATEST:-v0.0.0}
+          IFS=. read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+
+          case "$BUMP" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+            *) echo "::error::Unknown bump '$BUMP'."; exit 1 ;;
+          esac
+
+          echo "Bumping $LATEST → v$MAJOR.$MINOR.$PATCH ($BUMP)"
+          echo "tag=v$MAJOR.$MINOR.$PATCH" >> "$GITHUB_OUTPUT"
+          echo "minor_tag=v$MAJOR.$MINOR" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check that the image exists
+        run: |
+          if ! docker buildx imagetools inspect "$IMAGE:sha-${GITHUB_SHA::7}"; then
+            echo "::error::Cannot read image :sha-${GITHUB_SHA::7}. Its build is probably still running or has failed: check the Build workflow, then start the release again. Nothing was tagged."
+            exit 1
+          fi
+
+      # `imagetools create` writes new manifests pointing at the same digest —
+      # no rebuild.
+      - name: Add semver tags to image
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          MINOR_TAG: ${{ steps.version.outputs.minor_tag }}
+        run: |
+          docker buildx imagetools create \
+            --tag "$IMAGE:$TAG" \
+            --tag "$IMAGE:$MINOR_TAG" \
+            --tag "$IMAGE:latest" \
+            "$IMAGE:sha-${GITHUB_SHA::7}"
+
+      # Tag + Release after the image is safely aliased. If we tagged first
+      # and image retag failed, we'd have an orphan git tag pointing at a
+      # version whose image isn't published.
+      - name: Create and push tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git tag "$TAG"
+          git push origin "refs/tags/$TAG"
+
+      # Create the GitHub Release object on top of the tag. `generate_release_notes`
+      # asks GitHub to auto-collect PR titles + authors merged between the previous
+      # Release and this one, turning /releases into a real changelog instead
+      # of a list of bare tags.
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
