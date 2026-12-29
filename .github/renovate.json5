@@ -4,7 +4,8 @@
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   // Disable every built-in manager (npm, dockerfile, ...) except github-actions.
   enabledManagers: ["github-actions"],
-  // PR titles use Conventional Commits: `deps(<action>): ...`
+  // PR titles use Conventional Commits: `deps(github-actions): ...` for a
+  // grouped PR, `deps(<action>): ...` when only one action has an update.
   semanticCommits: "enabled",
   semanticCommitType: "deps",
   packageRules: [
@@ -25,6 +26,9 @@
       versioning: "semver-coerced",
       pinDigests: true,
       separateMajorMinor: false,
+      groupName: "github-actions",
+      // Without this, a grouped PR takes the scope from its first action.
+      group: { semanticCommitScope: "github-actions" },
       semanticCommitScope: "{{depName}}",
       commitMessageTopic: "{{depName}}",
     },

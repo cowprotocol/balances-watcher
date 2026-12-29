@@ -1,0 +1,98 @@
+name: Build
+
+# - PR                          → Dockerfile smoke test (no push).
+# - PR merged into main         → pushes :sha-<7>. Nothing is released:
+#                                 `release.yml` does that, started by hand.
+# - PR closed without merge     → nothing runs (guarded by `if`).
+
+on:
+  pull_request:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+# One group per merged commit: GitHub keeps only the newest pending run in a
+# group, so a shared one would drop images when several PRs merge in a row.
+concurrency:
+  group: ${{ github.event_name == 'pull_request_target' && format('merge-build-{0}', github.sha) || format('pr-build-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build image
+    # PR: validation build (no push).
+    # Merge: build + push of :sha-<7> (linux/amd64 and linux/arm64, arm64
+    # via QEMU). Semver tags happen in `release.yml`.
+    # PR-closed-without-merge: skip.
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      # persist-credentials: false — don't leave GITHUB_TOKEN in the runner's
+      # `.git/config` after checkout. Anything reading .git/config in a later
+      # step (e.g. malicious build.rs on a PR) would otherwise pick it up.
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4.3.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      # Login runs on every event now — even on `pull_request` builds we
+      # need GHCR auth to pull/push the registry-hosted buildx cache tag
+      # (`cache-from`/`cache-to: type=registry,ref=ghcr.io/...:buildcache-*`).
+      # Without login, buildx falls back to an anonymous token request that
+      # 403s on private GHCR packages. GITHUB_TOKEN on same-repo PRs has
+      # `packages: write`; on fork PRs it's read-only, which is enough for
+      # `cache-from`. `cache-to` is skipped on non-merge events anyway.
+      - name: Login to GHCR
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only :sha-<7> here. Semver aliases (:vX.Y.Z, :vX.Y, :latest) are
+      # added by `release.yml` via `docker buildx imagetools create`.
+      - name: Docker meta (tags/labels)
+        if: github.event_name == 'pull_request_target'
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha
+
+      # Registry-hosted cache instead of `type=gha`. The GHA Cache API v2
+      # backend has been flaky (opaque "failed to reserve cache" 5xx from
+      # the service even under quota); a dedicated GHCR tag as a cache
+      # manifest sidesteps it entirely. We already hold `packages: write`,
+      # so no extra permission needed.
+      #
+      # PR builds only READ the cache; only merges (`pull_request_target`)
+      # WRITE it. This means a poisoned PR build cannot pollute what the
+      # next merge picks up, and fork PRs (with a read-only GITHUB_TOKEN)
+      # don't try — and fail — to push cache blobs.
+      - name: Build & push
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          push: ${{ github.event_name == 'pull_request_target' }}
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: ${{ github.event_name == 'pull_request_target' && format('type=registry,ref={0}/{1}:buildcache,mode=min', env.REGISTRY, env.IMAGE_NAME) || '' }}
